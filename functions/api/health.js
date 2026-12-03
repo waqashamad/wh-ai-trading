@@ -1,20 +1,41 @@
 
-export async function onRequestGet() {
-  return new Response(
-    JSON.stringify({
+exports.handler = async (event) => {
+  const headers = {
+    "Content-Type": "application/json",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type"
+  };
+
+  if (event.httpMethod === "OPTIONS") {
+    return {
+      statusCode: 200,
+      headers,
+      body: JSON.stringify({ ok: true })
+    };
+  }
+
+  if (event.httpMethod !== "GET") {
+    return {
+      statusCode: 405,
+      headers,
+      body: JSON.stringify({
+        ok: false,
+        error: "Only GET requests are allowed"
+      })
+    };
+  }
+
+  return {
+    statusCode: 200,
+    headers,
+    body: JSON.stringify({
       ok: true,
       name: "WH AI TRADING",
-      status: "ONLINE",
-      server: "Cloudflare Pages Functions",
-      timestamp: new Date().toISOString(),
-      message: "WH AI TRADING backend is running successfully."
-    }),
-    {
-      status: 200,
-      headers: {
-        "Content-Type": "application/json",
-        "Cache-Control": "no-store"
-      }
-    }
-  );
-}
+      platform: "Netlify",
+      status: "online",
+      backend: "working",
+      timestamp: new Date().toISOString()
+    })
+  };
+};
