@@ -1,24 +1,75 @@
 
-const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
-  "Content-Type": "application/json",
+const HEADERS = {
+  "Content-Type": "application/json; charset=utf-8",
   "Cache-Control": "no-store"
 };
 
-const json = (data, status = 200) =>
-  new Response(JSON.stringify(data), {
+function reply(data, status = 200) {
+  return new Response(JSON.stringify(data), {
     status,
-    headers: corsHeaders
+    headers: HEADERS
+  });
+}
+
+const INTERVALS = new Set([
+  "1m", "3m", "5m", "15m", "30m",
+  "1h", "2h", "4h", "6h", "8h",
+  "12h", "1d", "3d", "1w", "1M"
+]);
+
+async function getJSON(url) {
+  const response = await fetch(url, {
+    headers: { "Accept": "application/json" }
   });
 
-const allowedIntervals = [
-  "1s", "1m", "3m", "5m", "15m", "30m",
-  "1h", "2h", "4h", "6h", "8h", "12h", "1d"
-];
+  const text = await response.text();
+
+  let data;
+
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new Error("Binance returned an invalid response.");
+  }
+
+  if (!response.ok) {
+    throw new Error(
+      data.msg || data.message ||
+      `Exchange request failed: HTTP ${response.status}`
+    );
+  }
+
+  return data;
+}
+
+async function getSpotJSON(path, params) {
+  const query = new URLSearchParams(params).toString();
+
+  const hosts = [
+    "https://api.binance.com",
+    "https://data-api.binance.vision"
+  ];
+
+  let lastError;
+
+  for (const host of hosts) {
+    try {
+      return await getJSON(`${host}${path}?${query}`);
+    } catch (error) {
+      lastError = error;
+    }
+  }
+
+  throw lastError || new Error("Spot market data unavailable.");
+}
 
 function normalizeCandles(rows) {
+  if (!Array.isArray(rows)) {
+    throw new Error("Invalid candle data received.");
+  }
+
   return rows.map(k => ({
-    time: k[0],
+    time: Number(k[0]),
     open: Number(k[1]),
     high: Number(k[2]),
     low: Number(k[3]),
@@ -30,7 +81,12 @@ function normalizeCandles(rows) {
 export async function onRequestOptions() {
   return new Response(null, {
     status: 204,
-    headers: corsHeaders
+    headers: {
+      ...HEADERS,
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "GET, OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type"
+    }
   });
 }
 
@@ -38,72 +94,101 @@ export async function onRequestGet({ request }) {
   try {
     const url = new URL(request.url);
 
-    const symbol = (url.searchParams.get("symbol") || "BTCUSDT")
-      .toUpperCase();
+    const symbol = (
+      url.searchParams.get("symbol") || "BTCUSDT"
+    ).toUpperCase().trim();
 
     const requestedInterval =
       url.searchParams.get("interval") || "1m";
 
-    const market =
-      (url.searchParams.get("market") || "spot").toLowerCase();
+    const market = (
+      url.searchParams.get("market") || "spot"
+    ).toLowerCase();
 
+    // Validate trading pair
     if (!/^[A-Z0-9]{5,20}$/.test(symbol)) {
-      return json({ error: "Invalid trading symbol" }, 400);
+      return reply({
+        ok: false,
+        error: "Invalid cryptocurrency symbol."
+      }, 400);
     }
 
-    if (!allowedIntervals.includes(requestedInterval)) {
-      return json({
-        error: "Unsupported interval. Use 1s, 1m, 3m, 5m, 15m, 30m, 1h, 2h, 4h, 6h, 8h, 12h or 1d."
+    // Binance does not provide native second-based candles.
+    // Map these requests to the smallest available candle.
+    const intervalAliases = {
+      "5s": "1m",
+      "15s": "1m",
+      "30s": "1m",
+      "24h": "1d"
+    };
+
+    const interval =
+      intervalAliases[requestedInterval] || requestedInterval;
+
+    if (!INTERVALS.has(interval)) {
+      return reply({
+        ok: false,
+        error: "Unsupported interval. Use 1m, 3m, 5m, 15m, 30m, 1h, 2h, 4h, 6h, 8h, 12h, 1d, 3d, 1w or 1M."
       }, 400);
     }
 
     if (!["spot", "futures"].includes(market)) {
-      return json({ error: "Market must be spot or futures" }, 400);
+      return reply({
+        ok: false,
+        error: "Market must be spot or futures."
+      }, 400);
     }
 
-    const base = market === "futures"
-      ? "https://fapi.binance.com"
-      : "https://api.binance.com";
+    const params = {
+      symbol,
+      interval,
+      limit: "100"
+    };
 
-    const interval = requestedInterval === "1s" && market === "futures"
-      ? "1m"
-      : requestedInterval;
+    let tickerData;
+    let candleData;
+    let futuresData = null;
 
-    const tickerUrl =
-      `${base}/fapi/v1/ticker/24hr?symbol=${symbol}`;
+    if (market === "spot") {
+      const results = await Promise.all([
+        getSpotJSON("/api/v3/ticker/24hr", {
+          symbol
+        }),
+        getSpotJSON("/api/v3/klines", params)
+      ]);
 
-    const candlesUrl =
-      `${base}/${market === "futures" ? "fapi" : "api"}/v1/klines` +
-      `?symbol=${symbol}&interval=${interval}&limit=100`;
+      tickerData = results[0];
+      candleData = results[1];
 
-    const requests = [
-      fetch(tickerUrl),
-      fetch(candlesUrl)
-    ];
+    } else {
+      const base = "https://fapi.binance.com";
 
-    if (market === "futures") {
-      requests.push(
-        fetch(`${base}/fapi/v1/premiumIndex?symbol=${symbol}`)
-      );
+      const results = await Promise.all([
+        getJSON(
+          `${base}/fapi/v1/ticker/24hr?symbol=${symbol}`
+        ),
+        getJSON(
+          `${base}/fapi/v1/klines?${new URLSearchParams(params)}`
+        ),
+        getJSON(
+          `${base}/fapi/v1/premiumIndex?symbol=${symbol}`
+        ),
+        getJSON(
+          `${base}/fapi/v1/openInterest?symbol=${symbol}`
+        )
+      ]);
 
-      requests.push(
-        fetch(`${base}/fapi/v1/openInterest?symbol=${symbol}`)
-      );
+      tickerData = results[0];
+      candleData = results[1];
+
+      futuresData = {
+        fundingRate: Number(results[2].lastFundingRate),
+        markPrice: Number(results[2].markPrice),
+        indexPrice: Number(results[2].indexPrice),
+        nextFundingTime: Number(results[2].nextFundingTime),
+        openInterest: Number(results[3].openInterest)
+      };
     }
-
-    const responses = await Promise.all(requests);
-
-    for (const response of responses) {
-      if (!response.ok) {
-        const detail = await response.text();
-        throw new Error(
-          `Binance API error (${response.status}): ${detail.slice(0, 180)}`
-        );
-      }
-    }
-
-    const tickerData = await responses[0].json();
-    const candleData = await responses[1].json();
 
     const ticker = {
       price: Number(tickerData.lastPrice),
@@ -113,6 +198,10 @@ export async function onRequestGet({ request }) {
       quoteVolume: Number(tickerData.quoteVolume)
     };
 
+    if (!Number.isFinite(ticker.price)) {
+      throw new Error("Exchange returned an invalid price.");
+    }
+
     const result = {
       ok: true,
       source: "Binance",
@@ -120,28 +209,20 @@ export async function onRequestGet({ request }) {
       market,
       interval: requestedInterval,
       actualInterval: interval,
+      intervalNote: interval !== requestedInterval
+        ? `Requested ${requestedInterval}; Binance data uses ${interval}.`
+        : null,
       ticker,
-      candles: normalizeCandles(candleData)
+      candles: normalizeCandles(candleData),
+      futures: futuresData
     };
 
-    if (market === "futures") {
-      const premium = await responses[2].json();
-      const interest = await responses[3].json();
-
-      result.futures = {
-        fundingRate: Number(premium.lastFundingRate),
-        markPrice: Number(premium.markPrice),
-        indexPrice: Number(premium.indexPrice),
-        openInterest: Number(interest.openInterest)
-      };
-    }
-
-    return json(result);
+    return reply(result);
 
   } catch (error) {
-    return json({
+    return reply({
       ok: false,
-      error: error.message || "Unable to load market data"
+      error: error.message || "Unable to load market data."
     }, 502);
   }
-}
+  }
