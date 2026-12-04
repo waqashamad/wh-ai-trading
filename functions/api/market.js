@@ -1,185 +1,183 @@
-
-const headers = {
-  "Content-Type": "application/json",
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type"
-};
-
-function reply(statusCode, data) {
-  return {
-    statusCode,
-    headers,
-    body: JSON.stringify(data)
-  };
-}
-
 exports.handler = async (event) => {
+  const headers = {
+    "Content-Type": "application/json",
+    "Access-Control-Allow-Origin": "*"
+  };
+
   if (event.httpMethod === "OPTIONS") {
-    return reply(200, { ok: true });
+    return { statusCode: 200, headers };
   }
 
   if (event.httpMethod !== "GET") {
-    return reply(405, {
-      ok: false,
-      error: "Only GET requests are allowed"
-    });
+    return {
+      statusCode: 405,
+      headers,
+      body: JSON.stringify({ ok: false, error: "Method not allowed" })
+    };
   }
 
   try {
+    const apiKey = process.env.COINGECKO_API_KEY;
+
+    if (!apiKey) {
+      throw new Error("COINGECKO_API_KEY is missing in Netlify");
+    }
+
     const params = event.queryStringParameters || {};
+    let symbol = (params.symbol || "BTCUSDT").toUpperCase();
 
-    const symbol = String(params.symbol || "BTCUSDT").toUpperCase();
-    let interval = String(params.interval || "1m");
-    const market = String(params.market || "spot").toLowerCase();
+    symbol = symbol.replace(/USDT$|USDC$|USD$/, "");
 
-    if (!/^[A-Z0-9]{5,20}$/.test(symbol)) {
-      return reply(400, { ok: false, error: "Invalid symbol" });
-    }
+    const knownCoins = {
+      BTC: "bitcoin",
+      ETH: "ethereum",
+      BNB: "binancecoin",
+      SOL: "solana",
+      XRP: "ripple",
+      ADA: "cardano",
+      DOGE: "dogecoin",
+      TRX: "tron",
+      TON: "the-open-network",
+      DOT: "polkadot",
+      LTC: "litecoin",
+      BCH: "bitcoin-cash",
+      LINK: "chainlink",
+      AVAX: "avalanche-2",
+      SHIB: "shiba-inu",
+      PEPE: "pepe",
+      SUI: "sui",
+      XLM: "stellar",
+      HBAR: "hedera-hashgraph",
+      UNI: "uniswap",
+      AAVE: "aave",
+      NEAR: "near",
+      ETC: "ethereum-classic",
+      FIL: "filecoin",
+      APT: "aptos",
+      ICP: "internet-computer",
+      ATOM: "cosmos",
+      XMR: "monero",
+      USDT: "tether",
+      USDC: "usd-coin"
+    };
 
-    if (!["spot", "futures"].includes(market)) {
-      return reply(400, { ok: false, error: "Invalid market type" });
-    }
+    const apiHeaders = {
+      "accept": "application/json",
+      "x-cg-demo-api-key": apiKey
+    };
 
-    const allowedIntervals = [
-      "1m", "3m", "5m", "15m", "30m",
-      "1h", "2h", "4h", "6h", "8h",
-      "12h", "1d", "3d", "1w", "1M"
-    ];
-
-    let intervalNote = null;
-
-    if (["5s", "15s", "30s"].includes(interval)) {
-      intervalNote = "اس وقت 5، 15 اور 30 سیکنڈ کا ڈیٹا دستیاب نہیں؛ 1 منٹ کا ڈیٹا استعمال ہو رہا ہے۔";
-      interval = "1m";
-    }
-
-    if (interval === "24h") {
-      interval = "1d";
-      intervalNote = "24h کے لیے 1 دن کا کینڈل ڈیٹا استعمال ہو رہا ہے۔";
-    }
-
-    if (!allowedIntervals.includes(interval)) {
-      return reply(400, { ok: false, error: "Unsupported interval" });
-    }
-
-    const isFutures = market === "futures";
-
-    const baseUrl = isFutures
-      ? "https://fapi.binance.com"
-      : "https://api.binance.com";
-
-    const tickerPath = isFutures
-      ? "/fapi/v1/ticker/24hr"
-      : "/api/v3/ticker/24hr";
-
-    const candlesPath = isFutures
-      ? "/fapi/v1/klines"
-      : "/api/v3/klines";
-
-    async function getJson(url) {
-      const response = await fetch(url, {
-        headers: { "Accept": "application/json" }
-      });
+    async function cgRequest(path) {
+      const response = await fetch(
+        "https://api.coingecko.com/api/v3" + path,
+        { headers: apiHeaders }
+      );
 
       const data = await response.json();
 
       if (!response.ok) {
         throw new Error(
-          data && data.msg
-            ? data.msg
-            : `Market API error: ${response.status}`
+          data.error || data.status?.error_message ||
+          `CoinGecko error: ${response.status}`
         );
       }
 
       return data;
     }
 
-    const tickerUrl =
-      `${baseUrl}${tickerPath}?symbol=${encodeURIComponent(symbol)}`;
+    let coinId = knownCoins[symbol];
 
-    const candlesUrl =
-      `${baseUrl}${candlesPath}?symbol=${encodeURIComponent(symbol)}` +
-      `&interval=${encodeURIComponent(interval)}&limit=100`;
+    // Unknown coins: search CoinGecko by symbol
+    if (!coinId) {
+      const search = await cgRequest(
+        "/search?query=" + encodeURIComponent(symbol)
+      );
 
-    const [tickerRaw, candlesRaw] = await Promise.all([
-      getJson(tickerUrl),
-      (async () => {
-        try {
-          return await getJson(candlesUrl);
-        } catch (error) {
-          if (isFutures) throw error;
+      const matches = (search.coins || []).filter(
+        coin => coin.symbol?.toUpperCase() === symbol
+      );
 
-          const fallbackUrl =
-            `https://data-api.binance.vision/api/v3/klines` +
-            `?symbol=${encodeURIComponent(symbol)}` +
-            `&interval=${encodeURIComponent(interval)}&limit=100`;
-
-          return await getJson(fallbackUrl);
-        }
-      })()
-    ]);
-
-    const candles = candlesRaw.map((c) => ({
-      time: Number(c[0]),
-      open: Number(c[1]),
-      high: Number(c[2]),
-      low: Number(c[3]),
-      close: Number(c[4]),
-      volume: Number(c[5]),
-      closeTime: Number(c[6])
-    }));
-
-    const ticker = {
-      symbol: tickerRaw.symbol,
-      price: Number(tickerRaw.lastPrice),
-      lastPrice: Number(tickerRaw.lastPrice),
-      change: Number(tickerRaw.priceChange),
-      changePercent: Number(tickerRaw.priceChangePercent),
-      high: Number(tickerRaw.highPrice),
-      low: Number(tickerRaw.lowPrice),
-      volume: Number(tickerRaw.volume),
-      quoteVolume: Number(tickerRaw.quoteVolume)
-    };
-
-    let futures = null;
-
-    if (isFutures) {
-      try {
-        const premiumUrl =
-          `https://fapi.binance.com/fapi/v1/premiumIndex` +
-          `?symbol=${encodeURIComponent(symbol)}`;
-
-        const premium = await getJson(premiumUrl);
-
-        futures = {
-          markPrice: Number(premium.markPrice),
-          indexPrice: Number(premium.indexPrice),
-          fundingRate: Number(premium.lastFundingRate),
-          nextFundingTime: Number(premium.nextFundingTime)
-        };
-      } catch (error) {
-        futures = { error: error.message };
+      if (!matches.length) {
+        throw new Error("Coin not found: " + symbol);
       }
+
+      coinId = matches[0].id;
     }
 
-    return reply(200, {
-      ok: true,
-      source: "Binance",
-      market,
-      symbol,
-      interval,
-      intervalNote,
-      ticker,
-      candles,
-      futures,
-      updatedAt: new Date().toISOString()
-    });
+    const [markets, ohlc] = await Promise.all([
+      cgRequest(
+        "/coins/markets?vs_currency=usd&ids=" +
+        encodeURIComponent(coinId) +
+        "&price_change_percentage=24h"
+      ),
+      cgRequest(
+        "/coins/" + encodeURIComponent(coinId) +
+        "/ohlc?vs_currency=usd&days=1"
+      )
+    ]);
+
+    const coin = markets[0];
+
+    if (!coin) {
+      throw new Error("Market data not available for " + symbol);
+    }
+
+    const candles = (ohlc || []).map(candle => [
+      candle[0],
+      candle[1],
+      candle[2],
+      candle[3],
+      candle[4],
+      0,
+      candle[0] + 1800000,
+      0,
+      0,
+      0,
+      0,
+      0
+    ]);
+
+    return {
+      statusCode: 200,
+      headers,
+      body: JSON.stringify({
+        ok: true,
+        source: "CoinGecko",
+        market: "spot",
+        requestedMarket: params.market || "spot",
+        symbol: symbol + "USDT",
+        interval: "30m",
+        ticker: {
+          symbol: symbol + "USDT",
+          lastPrice: String(coin.current_price),
+          priceChangePercent: String(
+            coin.price_change_percentage_24h || 0
+          ),
+          highPrice: String(coin.high_24h || 0),
+          lowPrice: String(coin.low_24h || 0),
+          volume: String(coin.total_volume || 0),
+          quoteVolume: String(coin.total_volume || 0)
+        },
+        candles,
+        coin: {
+          id: coin.id,
+          name: coin.name,
+          image: coin.image,
+          marketCap: coin.market_cap,
+          rank: coin.market_cap_rank
+        },
+        note: "CoinGecko spot market data. Free Demo OHLC granularity is automatic."
+      })
+    };
 
   } catch (error) {
-    return reply(502, {
-      ok: false,
-      error: error.message || "Market data could not be loaded"
-    });
+    return {
+      statusCode: 502,
+      headers,
+      body: JSON.stringify({
+        ok: false,
+        source: "CoinGecko",
+        error: error.message
+      })
+    };
   }
 };
