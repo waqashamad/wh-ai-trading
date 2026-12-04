@@ -3,13 +3,15 @@ const $ = id => document.getElementById(id);
 
 let candles = [];
 let ticker = null;
-let socket = null;
 let screenStream = null;
 let balance = 10000;
 let trades = [];
 let marketPayload = null;
+let refreshTimer = null;
 
-const fmt = n => Number(n).toLocaleString("en-US", {
+const API = "/.netlify/functions";
+
+const fmt = n => Number(n || 0).toLocaleString("en-US", {
   maximumFractionDigits: 8
 });
 
@@ -20,7 +22,7 @@ function setStatus(text, ok = true) {
 
 async function checkServer() {
   try {
-    const r = await fetch("/api/health");
+    const r = await fetch(`${API}/health`);
     const d = await r.json();
 
     $("serverStatus").textContent =
@@ -42,24 +44,49 @@ async function loadMarket() {
     `${symbol} · ${interval} · ${market.toUpperCase()}`;
 
   $("chartMessage").classList.remove("hidden");
-  $("chartMessage").textContent = "Loading exchange data…";
+  $("chartMessage").textContent = "Loading CoinGecko market data…";
 
   try {
-    const r = await fetch(
-      `/api/market?symbol=${symbol}&interval=${interval}&market=${market}`
-    );
+    const url =
+      `${API}/market?symbol=${encodeURIComponent(symbol)}` +
+      `&interval=${encodeURIComponent(interval)}` +
+      `&market=${encodeURIComponent(market)}`;
 
+    const r = await fetch(url);
     const d = await r.json();
 
-    if (!r.ok) throw Error(d.error || "Market unavailable");
+    if (!r.ok || !d.ok) {
+      throw Error(d.error || "Market unavailable");
+    }
 
     marketPayload = d;
-    ticker = d.ticker;
-    candles = d.candles || [];
+
+    const raw = d.ticker || {};
+
+    ticker = {
+      price: Number(raw.lastPrice),
+      changePercent: Number(raw.priceChangePercent),
+      high: Number(raw.highPrice),
+      low: Number(raw.lowPrice),
+      quoteVolume: Number(raw.quoteVolume || raw.volume || 0)
+    };
+
+    candles = (d.candles || []).map(c => ({
+      time: Number(c[0]),
+      open: Number(c[1]),
+      high: Number(c[2]),
+      low: Number(c[3]),
+      close: Number(c[4]),
+      volume: Number(c[5] || 0)
+    }));
+
+    if (!candles.length || !Number.isFinite(ticker.price)) {
+      throw Error("CoinGecko returned incomplete market data.");
+    }
 
     $("price").textContent = fmt(ticker.price);
 
-    const ch = Number(ticker.changePercent);
+    const ch = ticker.changePercent;
 
     $("change").textContent =
       `${ch >= 0 ? "+" : ""}${ch.toFixed(2)}%`;
@@ -76,16 +103,8 @@ async function loadMarket() {
     calcIndicators();
 
     if (market === "futures") {
-      $("funding").textContent =
-        d.futures?.fundingRate !== undefined
-          ? (d.futures.fundingRate * 100).toFixed(4) + "%"
-          : "—";
-
-      $("openInterest").textContent =
-        d.futures?.openInterest
-          ? fmt(d.futures.openInterest)
-          : "—";
-
+      $("funding").textContent = "Not provided by CoinGecko";
+      $("openInterest").textContent = "Not provided by CoinGecko";
       $("futuresChange").textContent = ch.toFixed(2) + "%";
     } else {
       $("funding").textContent = "Select Futures";
@@ -93,40 +112,12 @@ async function loadMarket() {
       $("futuresChange").textContent = "—";
     }
 
-    connect(symbol, market);
-    setStatus("MARKET CONNECTED");
+    setStatus("COINGECKO CONNECTED");
 
   } catch (e) {
     $("chartMessage").textContent = e.message;
     setStatus("MARKET ERROR", false);
   }
-}
-
-function connect(symbol, market) {
-  if (socket) socket.close();
-
-  const host = market === "futures"
-    ? "wss://fstream.binance.com/ws/"
-    : "wss://stream.binance.com:9443/ws/";
-
-  socket = new WebSocket(
-    `${host}${symbol.toLowerCase()}@ticker`
-  );
-
-  socket.onmessage = e => {
-    const d = JSON.parse(e.data);
-
-    $("price").textContent = fmt(d.c);
-
-    const p = Number(d.P);
-
-    $("change").textContent =
-      `${p >= 0 ? "+" : ""}${p.toFixed(2)}%`;
-
-    $("change").classList.toggle("negative", p < 0);
-  };
-
-  socket.onerror = () => setStatus("LIVE STREAM ISSUE", false);
 }
 
 function drawChart() {
@@ -281,7 +272,7 @@ async function askAI(extra = {}) {
   $("aiAnswer").textContent = "AI is analyzing…";
 
   try {
-    const r = await fetch("/api/ai", {
+    const r = await fetch(`${API}/ai`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -304,7 +295,9 @@ async function askAI(extra = {}) {
 
     const d = await r.json();
 
-    if (!r.ok) throw Error(d.error || "AI request failed");
+    if (!r.ok || !d.ok) {
+      throw Error(d.error || "AI request failed");
+    }
 
     $("aiAnswer").textContent =
       d.answer +
@@ -313,7 +306,7 @@ async function askAI(extra = {}) {
   } catch (e) {
     $("aiAnswer").textContent =
       "AI error: " + e.message +
-      "\nCheck that the selected provider API key is saved as a Cloudflare Secret.";
+      "\nCheck the selected provider API key in Netlify Environment variables.";
   } finally {
     $("askBtn").disabled = false;
   }
@@ -486,4 +479,7 @@ window.addEventListener("resize", drawChart);
 
 checkServer();
 loadMarket();
-    
+
+// Refresh market data every 5 minutes to limit free API usage.
+if (refreshTimer) clearInterval(refreshTimer);
+refreshTimer = setInterval(loadMarket, 5 * 60 * 1000);
