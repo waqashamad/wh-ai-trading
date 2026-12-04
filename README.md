@@ -44,7 +44,7 @@ This project is intended for Cloudflare Pages with Pages Functions.
 4. Add AI provider API keys as encrypted Cloudflare environment secrets.
 5. Deploy the project.
 
-## AI API Secrets
+## AI API Secrets۔
 
 Configure only the keys for providers you use:
 
